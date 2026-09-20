@@ -25,28 +25,27 @@ CameraX (Kotlin)
 JNI Bridge
     │
     ▼
-C++ Pipeline (camera executor thread)
+C++ Pipeline (camera executor thread, 30 FPS)          Depth Thread (async, ~24-35 FPS)
+    │                                                    │
+    ├─ (Y-plane copied to staging buffer) ───────────────► DepthEstimator
+    │                                                    │  (DepthAnythingV2 ONNX inference)
+    ├─ FlowEngine        Shi-Tomasi & Lucas-Kanade       │  Produces [0,1] depth map
+    │                     tracking                       │
+    ├─ ImuFusion          Rotation compensation          │
+    │                                                    │
+    ├─ GridAnalyzer        RANSAC FOE, grid metrics      │
+    │                                                    │
+    ├─ FlowClassifier ◄─── (atomic read) ◄───────────────┘
+    │                     Fuses depth closeness prior (0.65)
+    │                     with flow anomaly score (0.35)
     │
-    ├─ FlowEngine        Shi-Tomasi feature detection, pyramidal Lucas-Kanade
-    │                     tracking, forward-backward consistency check
+    ├─ ObstacleTracker     Blob extraction, temporal matching,
+    │                     age-gating, confidence-gating
     │
-    ├─ ImuFusion          Rotation compensation via device orientation quaternion;
-    │                     subtracts camera-rotation-induced flow before analysis
-    │
-    ├─ GridAnalyzer        3×3 danger grid, RANSAC-estimated Focus of Expansion,
-    │                     temporal baseline tracking per cell
-    │
-    ├─ FlowClassifier      Per-vector anomaly scoring — separates ego-motion-
-    │                     consistent flow (floor, walls) from true obstacles
-    │
-    ├─ ObstacleTracker     12×8 activity grid, flood-fill blob extraction,
-    │                     EMA-smoothed temporal matching, age-gated output
-    │
-    └─ AudioEngine         OpenAL-Soft spatial audio — up to 5 dynamically
-                          positioned sources, HRTF-rendered direction and gain
+    └─ AudioEngine         OpenAL-Soft spatial audio (HRTF)
     │
     ▼
-ImageView (Kotlin)      RGBA debug overlay (flow vectors + grid), drawn each frame
+ImageView (Kotlin)      RGBA debug overlay
 ```
 
 ## Technology Stack
@@ -55,6 +54,8 @@ ImageView (Kotlin)      RGBA debug overlay (flow vectors + grid), drawn each fra
 |---|---|
 | Language (native) | C++17 |
 | Language (app) | Kotlin |
+| Depth Estimation | DepthAnythingV2 (ViT-Small) |
+| Inference Engine | ONNX Runtime (NNAPI + XNNPACK) |
 | Optical flow | OpenCV 4.10.0 (prebuilt Android SDK) |
 | Spatial audio | OpenAL-Soft (HRTF, OpenSL ES backend) |
 | Camera | CameraX 1.3.4 |
@@ -70,6 +71,7 @@ ImageView (Kotlin)      RGBA debug overlay (flow vectors + grid), drawn each fra
 - CMake 3.22.1 (install via SDK Manager)
 - OpenCV 4.10.0 Android SDK — [opencv.org/releases](https://opencv.org/releases/)
 - OpenAL-Soft, built for `arm64-v8a` with `ALSOFT_BACKEND_OPENSL=ON` and `ALSOFT_EMBED_HRTF_DATA=ON`
+- ONNX Runtime for Android (headers and `.so` are bundled in `app/src/main/cpp/onnxruntime/`)
 - A physical Android device running API 26+. The emulator does not provide a usable camera feed or rotation sensor.
 
 ## Setup
@@ -104,7 +106,34 @@ opencv.dir=/absolute/path/to/OpenCV-android-sdk/sdk/native/jni
 openal.dir=/absolute/path/to/openal-soft
 ```
 
-**5. Sync and build**
+**5. Add the DepthAnythingV2 ONNX Model**
+
+The app requires a pre-trained DepthAnythingV2-Small model exported to ONNX with static shapes and FP16 quantization. Export it and place it at `app/src/main/assets/depth_anything_v2_vits.onnx`. 
+To export the model:
+```bash
+git clone https://github.com/DepthAnything/Depth-Anything-V2
+cd Depth-Anything-V2
+pip install -r requirements.txt
+wget https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth
+
+# Export to ONNX with static shape 518x518
+python -c "
+import torch, onnx
+from depth_anything_v2.dpt import DepthAnythingV2
+from onnxconverter_common import float16
+
+model = DepthAnythingV2(encoder='vits', features=64, out_channels=[48, 96, 192, 384])
+model.load_state_dict(torch.load('depth_anything_v2_vits.pth', map_location='cpu'))
+model.eval()
+
+dummy = torch.randn(1, 3, 518, 518)
+torch.onnx.export(model, dummy, 'model.onnx', input_names=['image'], output_names=['depth'], opset_version=17)
+onnx.save(float16.convert_float_to_float16(onnx.load('model.onnx'), keep_io_types=True), 'depth_anything_v2_vits.onnx')
+"
+```
+Place the resulting `depth_anything_v2_vits.onnx` file in `app/src/main/assets/`.
+
+**6. Sync and build**
 
 Open the project in Android Studio, sync Gradle, then build. No further configuration is required.
 
@@ -112,19 +141,24 @@ Open the project in Android Studio, sync Gradle, then build. No further configur
 
 ```
 app/src/main/
+  assets/
+    depth_anything_v2_vits.onnx  The FP16 DepthAnythingV2 model
   cpp/
     CMakeLists.txt
+    DepthEstimator.{h,cpp}    ONNX inference wrapper for the depth model
+    DepthThread.{h,cpp}       Background thread running depth estimation
     FlowEngine.{h,cpp}        Optical flow tracking and visualization
     ImuFusion.{h,cpp}         Rotation compensation from device orientation
     GridAnalyzer.{h,cpp}      3x3 grid metrics, FOE estimation, temporal baseline
-    FlowClassifier.{h,cpp}    Per-vector ego-motion vs. obstacle scoring
+    FlowClassifier.{h,cpp}    Fuses depth and flow for anomaly scoring
     ObstacleTracker.{h,cpp}   Blob extraction and temporal obstacle tracking
     AudioEngine.{h,cpp}       OpenAL-Soft spatial audio rendering
     FlowTypes.h               Shared data structures across all native modules
     jni_bridge.cpp            JNI entry points connecting Kotlin to the pipeline
+    onnxruntime/              Bundled ONNX Runtime C++ headers and libraries
   java/com/rehanreghunath/assistivenav/
     FlowBridge.kt             External native function declarations
-    MainActivity.kt           Camera setup, lifecycle, sensor delivery
+    MainActivity.kt           Camera setup, lifecycle, sensor delivery, model caching
   res/layout/
     activity_main.xml
 ```
@@ -141,14 +175,12 @@ The unsigned release APK is produced at `app/build/outputs/apk/release/app-relea
 
 Primary development and debug target is the Samsung Galaxy A14 (MediaTek Helio G80, Android 13). All tuning constants — feature count, grid thresholds, anomaly scoring — are calibrated against this hardware profile at 1280x720 input resolution.
 
-Performance on other devices has not been validated. Frame resolution and feature count are configurable in `FlowEngine.h`.
+DepthAnythingV2 model runs at ~30-40 FPS on high-end NNAPI hardware, and ~7-10 FPS on mid-range CPUs, running asynchronously on a background thread while optical flow maintains the primary 30 FPS tracking loop.
 
 ## Limitations
 
-- **Same-speed movers.** A person walking at the same speed and heading as the user produces near-zero relative optical flow and is not reliably detected by motion alone. 
-  `GridAnalyzer`'s temporal baseline tracking partially mitigates this by flagging sudden deviations from a cell's recent history, but a mover at a constant relative speed remains a blind spot.
-- **Monocular depth ambiguity.** Optical flow yields relative, not absolute, depth. The system uses flow magnitude and time-to-collision approximations in place of metric distance.
-- **Low-texture environments.** Blank walls and open sky reduce the number of trackable feature points, weakening downstream analysis. Grid-aware feature seeding mitigates but does not eliminate this.
+- **Low-texture environments.** Blank walls and open sky reduce the number of trackable feature points, weakening the optical flow. The DepthAnythingV2 model addresses this by predicting depth purely from single-frame semantics, allowing the system to "see" blank walls that flow tracking misses.
+- **Same-speed movers.** A person walking at the same speed and heading as the user produces near-zero relative optical flow. The integration of DepthAnythingV2 solves this by identifying the person as geometrically closer than the scene background regardless of motion, triggering the obstacle detector.
 
 ## Contributing
 

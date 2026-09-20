@@ -25,6 +25,8 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.createBitmap
 import com.rehanreghunath.assistivenav.databinding.ActivityMainBinding
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -46,6 +48,7 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var isRunning         = false
     private var pipelineInitialized         = false
+    private var depthInitialized            = false
     private var cameraProvider: ProcessCameraProvider? = null
 
     companion object {
@@ -53,6 +56,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQUEST_CAMERA   = 100
         private const val HUD_UPDATE_EVERY = 10
         private const val IMU_DELAY        = SensorManager.SENSOR_DELAY_GAME
+        private const val DEPTH_MODEL_ASSET = "depth_anything_v2_vits.onnx"
     }
 
     //  Lifecycle
@@ -121,12 +125,43 @@ class MainActivity : AppCompatActivity() {
         if (pipelineInitialized) {
             FlowBridge.nativeDestroy()
             pipelineInitialized = false
+            depthInitialized = false
         }
 
         runOnUiThread {
             binding.start.setText(R.string.start)
             binding.debugText.setText(R.string.waiting)
             binding.flowView.visibility = android.view.View.INVISIBLE
+        }
+    }
+
+    //  Depth model asset management
+    //
+    //  The ONNX model is bundled in APK assets.  On first launch (or after
+    //  a version update), it is copied to internal storage so the native C++
+    //  code can open it as a regular file path.  Subsequent launches skip
+    //  the copy and use the cached file.
+
+    private fun getDepthModelPath(): String? {
+        val modelFile = File(filesDir, DEPTH_MODEL_ASSET)
+
+        if (modelFile.exists()) {
+            Log.d(TAG, "Depth model already cached at ${modelFile.absolutePath}")
+            return modelFile.absolutePath
+        }
+
+        return try {
+            Log.i(TAG, "Copying depth model from assets to internal storage...")
+            assets.open(DEPTH_MODEL_ASSET).use { input ->
+                FileOutputStream(modelFile).use { output ->
+                    input.copyTo(output, bufferSize = 8192)
+                }
+            }
+            Log.i(TAG, "Depth model cached at ${modelFile.absolutePath} (${modelFile.length()} bytes)")
+            modelFile.absolutePath
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to copy depth model from assets: ${e.message}")
+            null
         }
     }
 
@@ -265,6 +300,21 @@ class MainActivity : AppCompatActivity() {
                     bitmap = createBitmap(bmpW, bmpH)
                     pipelineInitialized = true
                     Log.d(TAG, "Pipeline init ${w}x${h}, bitmap=${bmpW}x${bmpH}")
+
+                    // Initialise depth model on the camera executor thread.
+                    // getDepthModelPath() copies from assets on first launch (~1-2s);
+                    // nativeInitDepth() loads the ONNX model and starts the depth thread.
+                    // Both are blocking but only happen once, on this background thread.
+                    if (!depthInitialized) {
+                        val modelPath = getDepthModelPath()
+                        if (modelPath != null) {
+                            FlowBridge.nativeInitDepth(modelPath)
+                            depthInitialized = true
+                            Log.i(TAG, "Depth model init requested: $modelPath")
+                        } else {
+                            Log.w(TAG, "Depth model not available — running flow-only pipeline")
+                        }
+                    }
                 }
 
                 val yPlane    = image.planes[0]
@@ -298,13 +348,16 @@ class MainActivity : AppCompatActivity() {
                     val d4str   = if (danger4 != null) "%.2f".format(danger4) else "--"
                     val d7str   = if (danger7 != null) "%.2f".format(danger7) else "--"
 
+                    val depthStatus = if (FlowBridge.nativeIsDepthReady()) "active" else "loading"
+
                     runOnUiThread {
                         if (isRunning) {
                             binding.flowView.setImageBitmap(bmp)
                             binding.flowView.visibility = android.view.View.VISIBLE
                             binding.debugText.text =
                                 "FPS: $fpsDisplay  |  Tracked: $tracked / $total\n" +
-                                        "Danger  mid: $d4str  fwd: $d7str"
+                                        "Danger  mid: $d4str  fwd: $d7str\n" +
+                                        "Depth: $depthStatus"
                         }
                     }
                 } else {

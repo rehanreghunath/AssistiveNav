@@ -67,7 +67,11 @@ android {
                 // OpenAL-Soft prebuilt libopenal.so
                 // The directory must contain ABI subdirectories:
                 //   arm64-v8a/libopenal.so
-                "$openalDir/build-android"
+                "$openalDir/build-android",
+                // ONNX Runtime prebuilt libonnxruntime.so
+                // Extracted from onnxruntime-android AAR; ABI subdirectory
+                // at: src/main/cpp/onnxruntime/lib/arm64-v8a/
+                "src/main/cpp/onnxruntime/lib"
             )
         }
 
@@ -92,6 +96,12 @@ android {
 
         buildFeatures {
             viewBinding = true
+        }
+    }
+
+    packaging {
+        jniLibs {
+            pickFirsts += listOf("**/libonnxruntime.so")
         }
     }
 

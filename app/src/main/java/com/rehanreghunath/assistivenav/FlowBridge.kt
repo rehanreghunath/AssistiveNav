@@ -10,6 +10,44 @@ object FlowBridge {
      *  After this returns, call [nativeSetFocalLength] with the real lens data
      *  before the first camera frame is submitted. */
     external fun nativeInit(width: Int, height: Int)
+
+    /**
+     * Initialise the DepthAnythingV2 transformer inference pipeline.
+     *
+     * Loads the ONNX model from [modelPath] (absolute path to a file on device
+     * storage, typically copied from assets on first launch) and starts a
+     * background thread that runs depth inference asynchronously.
+     *
+     * Model loading takes ~1-2s.  The depth thread begins producing results
+     * after the first frame is submitted via [nativeProcessFrame].  Until then,
+     * the flow-only pipeline operates identically to the pre-depth build.
+     *
+     * Call once from the camera executor thread after [nativeInit].
+     *
+     * @param modelPath absolute path to the .onnx file on device internal storage
+     */
+    external fun nativeInitDepth(modelPath: String)
+
+    /**
+     * Whether the depth model has loaded successfully.
+     *
+     * Returns false until [nativeInitDepth] has completed model loading and
+     * the ONNX Runtime session is ready.  Useful for HUD status display.
+     */
+    external fun nativeIsDepthReady(): Boolean
+
+    /**
+     * Returns the latest depth map as an RGBA byte array for debug overlay.
+     *
+     * Depth values are mapped to brightness: close surfaces = white,
+     * far surfaces = black.  The output is 518×518×4 bytes RGBA at the
+     * model's native output resolution.
+     *
+     * Returns null if depth is not available yet (model still loading or
+     * no frames have been processed).
+     */
+    external fun nativeGetDepthFrame(): ByteArray?
+
     /**
      * Override the focal length used for IMU rotation compensation.
      *
@@ -45,10 +83,14 @@ object FlowBridge {
     /**
      * Process one camera frame.
      *
+     * When depth is available (after [nativeInitDepth] and first inference),
+     * the Y-plane is also submitted to the background depth thread for async
+     * inference.  The fused flow+depth classify is used automatically.
+     *
      * @param yPlane     Raw bytes of the Y-plane from YUV_420_888
      * @param width      Frame width in pixels
      * @param height     Frame height in pixels
-     * @param rowStride  Bytes per row (may be > width due to hardware padding)
+     * @param rowStride  Bytes per row (may be >width due to hardware padding)
      * @param timestampNs Frame timestamp from CameraX in nanoseconds
      * @return Float[3] = [trackedCount, totalPts, globalMeanMag]. Null on error.
      */

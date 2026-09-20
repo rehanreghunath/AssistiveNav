@@ -8,6 +8,8 @@
 #include "ObstacleTracker.h"
 #include "AudioEngine.h"
 #include "FlowClassifier.h"
+#include "DepthEstimator.h"
+#include "DepthThread.h"
 
 #define LOG_TAG "JNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -21,6 +23,8 @@ static std::unique_ptr<assistivenav::AudioEngine>     gAudioEngine;
 static std::unique_ptr<assistivenav::FlowResult>      gLastResult;
 static std::unique_ptr<assistivenav::GridResult>      gLastGridResult;
 static std::unique_ptr<assistivenav::FlowClassifier>  gFlowClassifier;
+static std::unique_ptr<assistivenav::DepthEstimator>  gDepthEstimator;
+static std::unique_ptr<assistivenav::DepthThread>     gDepthThread;
 
 static std::mutex gPipelineMutex;
 
@@ -38,9 +42,9 @@ static constexpr int kGridResultFloats = 9 * 5 + 3;  // 48
 //    [kHardThresh, ∞)     rapid head/body turn                 → fully silent
 //
 //  Threshold rationale (rad/s):
-//    Walking micro-sway: < 0.15 rad/s  (< 9°/s)
+//    Walking micro-sway: < 0.15 rad/s  (<9°/s)
 //    Casual look around: 0.3 – 0.8 rad/s  (17 – 46°/s)
-//    Fast head snap:     > 1.2 rad/s   (> 69°/s)
+//    Fast head snap:     > 1.2 rad/s   (>69°/s)
 //
 //  Setting kSoftThresh at 0.30 leaves normal ambulation untouched.
 //  Setting kHardThresh at 1.20 ensures any deliberate scan suppresses audio.
@@ -77,6 +81,56 @@ Java_com_rehanreghunath_assistivenav_FlowBridge_nativeInit(
         LOGE("AudioEngine init failed — continuing without audio");
     }
     LOGI("All subsystems init %dx%d", (int)width, (int)height);
+}
+
+//
+//  nativeInitDepth
+//
+//  Initialise the DepthAnythingV2 transformer inference pipeline.
+//  modelPath must be an absolute path to the .onnx file on device storage
+//  (typically copied from assets to internal storage on first launch).
+//
+//  This creates the DepthEstimator (which loads the ONNX model — ~1-2s) and
+//  starts the background depth inference thread.  Both are independent of the
+//  camera pipeline; the first depth result will be available after the first
+//  frame is submitted and inference completes (~100-800ms depending on
+//  hardware acceleration).
+//
+//  Safe to call from any thread; uses gPipelineMutex.
+//
+
+JNIEXPORT void JNICALL
+Java_com_rehanreghunath_assistivenav_FlowBridge_nativeInitDepth(
+        JNIEnv* env, jobject /*thiz*/, jstring modelPath) {
+    std::lock_guard<std::mutex> lock(gPipelineMutex);
+
+    const char* path = env->GetStringUTFChars(modelPath, nullptr);
+    if (!path) {
+        LOGE("nativeInitDepth: null model path");
+        return;
+    }
+
+    LOGI("Loading depth model from %s", path);
+    gDepthEstimator = std::make_unique<assistivenav::DepthEstimator>(std::string(path));
+    env->ReleaseStringUTFChars(modelPath, path);
+
+    if (!gDepthEstimator->isReady()) {
+        LOGE("DepthEstimator failed to load — continuing without depth");
+        gDepthEstimator.reset();
+        return;
+    }
+
+    gDepthThread = std::make_unique<assistivenav::DepthThread>(gDepthEstimator.get());
+    gDepthThread->start();
+    LOGI("Depth pipeline initialised and thread started");
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_rehanreghunath_assistivenav_FlowBridge_nativeIsDepthReady(
+        JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gPipelineMutex);
+    if (!gDepthEstimator) return JNI_FALSE;
+    return gDepthEstimator->isReady() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -120,10 +174,21 @@ Java_com_rehanreghunath_assistivenav_FlowBridge_nativeUpdateImu(
 //  Audio trigger path (restored and extended):
 //
 //    FlowEngine → ImuFusion(compensate) → GridAnalyzer
-//      → FlowClassifier (anomalyScore per vector)
+//      → FlowClassifier (anomalyScore per vector, fused with depth when available)
 //      → ObstacleTracker (blob persistence, age gate, confidence gate)
 //      → computeSuppressionFactor(ImuFusion::rotationRateRadPerSec())
 //      → AudioEngine::updateFromObstacles(frame, suppressionFactor)
+//
+//    DEPTH INTEGRATION:
+//      Each frame, the Y-plane is submitted to the DepthThread for async
+//      inference (non-blocking memcpy to staging buffer).  The latest
+//      DepthResult is read lock-free and passed to FlowClassifier::classify()
+//      as an optional depth context.  When depth is available, the fused
+//      classify() overload blends flow anomaly (0.35) with depth closeness
+//      (0.65) — the transformer is the primary depth estimator.  When depth
+//      is unavailable (model still loading, stale result), the flow-only
+//      classify() is used as fallback.  All existing safety gates are
+//      unchanged.
 //
 //    SIDE SELECTION: AudioEngine uses obstacle.normX (blob centroid X)
 //    for left/right panning.  This is immune to the flow-direction inversion
@@ -157,10 +222,22 @@ Java_com_rehanreghunath_assistivenav_FlowBridge_nativeProcessFrame(
     jbyte* yData = env->GetByteArrayElements(yPlane, nullptr);
     if (!yData) return nullptr;
 
+    const uint8_t* yPtr = reinterpret_cast<const uint8_t*>(yData);
+
     assistivenav::FlowResult result = gPipeline->processFrame(
-            reinterpret_cast<const uint8_t*>(yData),
+            yPtr,
             static_cast<int>(rowStride),
             static_cast<int64_t>(timestampNs));
+
+    // Submit Y-plane to depth thread for async inference.
+    // Non-blocking: copies to staging buffer, ~0.2ms for 720p.
+    if (gDepthThread) {
+        gDepthThread->submitFrame(yPtr,
+                                  static_cast<int>(width),
+                                  static_cast<int>(height),
+                                  static_cast<int>(rowStride),
+                                  static_cast<int64_t>(timestampNs));
+    }
 
     env->ReleaseByteArrayElements(yPlane, yData, JNI_ABORT);
 
@@ -177,13 +254,22 @@ Java_com_rehanreghunath_assistivenav_FlowBridge_nativeProcessFrame(
         }
 
         // Step 3: Assign anomalyScore to each vector.
-        //         Score = 0 → consistent with background ego-motion (floor, wall)
-        //         Score = 1 → independent of ego-motion (close obstacle, mover)
-        //         Requires gridResult for the FOE estimate.
+        //         When depth is available, the fused overload blends flow anomaly
+        //         (0.35) with transformer depth closeness (0.65).
+        //         When depth is unavailable, the flow-only overload is used.
         if (gFlowClassifier) {
-            gFlowClassifier->classify(result, gridResult,
-                                      static_cast<int>(width),
-                                      static_cast<int>(height));
+            if (gDepthThread) {
+                // Lock-free read of the latest depth result.
+                const assistivenav::DepthResult depthResult = gDepthThread->getLatestDepth();
+                gFlowClassifier->classify(result, gridResult,
+                                          static_cast<int>(width),
+                                          static_cast<int>(height),
+                                          &depthResult);
+            } else {
+                gFlowClassifier->classify(result, gridResult,
+                                          static_cast<int>(width),
+                                          static_cast<int>(height));
+            }
         }
 
         // Step 4: Blob detection, temporal matching, age-gate, confidence-gate.
@@ -233,6 +319,47 @@ Java_com_rehanreghunath_assistivenav_FlowBridge_nativeGetRgbaFrame(
     return out;
 }
 
+//
+//  nativeGetDepthFrame
+//
+//  Returns the latest depth map as a grayscale RGBA overlay for debug
+//  visualisation.  Depth values are mapped to brightness: close = bright,
+//  far = dark.  The output size matches the model's native output (518×518)
+//  encoded as 518×518×4 bytes RGBA.
+//
+//  Returns null if depth is not available yet.
+//
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_rehanreghunath_assistivenav_FlowBridge_nativeGetDepthFrame(
+        JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gPipelineMutex);
+    if (!gDepthThread) return nullptr;
+
+    const assistivenav::DepthResult depth = gDepthThread->getLatestDepth();
+    if (!depth.valid || depth.depthMap.empty()) return nullptr;
+
+    const int pixels = depth.width * depth.height;
+    const int rgbaSize = pixels * 4;
+
+    jbyteArray out = env->NewByteArray(rgbaSize);
+    if (!out) return nullptr;
+
+    // Map depth [0,1] to grayscale RGBA: close (1.0) = white, far (0.0) = black
+    std::vector<uint8_t> rgba(rgbaSize);
+    for (int i = 0; i < pixels; ++i) {
+        const uint8_t val = static_cast<uint8_t>(depth.depthMap[i] * 255.0f);
+        rgba[i * 4 + 0] = val;  // R
+        rgba[i * 4 + 1] = val;  // G
+        rgba[i * 4 + 2] = val;  // B
+        rgba[i * 4 + 3] = 255;  // A
+    }
+
+    env->SetByteArrayRegion(out, 0, rgbaSize,
+                            reinterpret_cast<const jbyte*>(rgba.data()));
+    return out;
+}
+
 JNIEXPORT jfloatArray JNICALL
 Java_com_rehanreghunath_assistivenav_FlowBridge_nativeGetGridResult(
         JNIEnv* env, jobject /*thiz*/) {
@@ -269,6 +396,14 @@ JNIEXPORT void JNICALL
 Java_com_rehanreghunath_assistivenav_FlowBridge_nativeDestroy(
         JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(gPipelineMutex);
+
+    // Stop depth thread first — it references gDepthEstimator.
+    if (gDepthThread) {
+        gDepthThread->stop();
+        gDepthThread.reset();
+    }
+    gDepthEstimator.reset();
+
     gFlowClassifier.reset();
     gAudioEngine.reset();
     gObstacleTracker.reset();

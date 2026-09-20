@@ -29,6 +29,14 @@ namespace assistivenav {
     //     vectors with low angular deviation, then flag vectors whose magnitude
     //     exceeds that rate.
     //
+    //  C. DEPTH CLOSENESS (when DepthResult available)
+    //     The DepthAnythingV2 transformer produces a per-pixel relative depth
+    //     map.  For each flow vector, the depth value at its position is
+    //     compared against the scene median.  Regions closer than the median
+    //     receive a depth-based anomaly boost.  This captures static close
+    //     obstacles (low-texture walls, pillars) and same-speed movers that
+    //     optical flow alone misses.
+    //
     //  Spatial priors are also applied:
     //    • Bottom of frame (chest-mount → floor) receives heavy suppression
     //      when the flow is also radially consistent (doubly confirmed floor).
@@ -49,9 +57,20 @@ namespace assistivenav {
 
         /** Tag every vector in result.vectors with an anomalyScore.
          *  grid must be the result from GridAnalyzer::analyze() for the same
-         *  frame so that the current FOE estimate is available. */
+         *  frame so that the current FOE estimate is available.
+         *  Flow-only scoring (no depth context). */
         void classify(FlowResult& result, const GridResult& grid,
                       int width, int height) const;
+
+        /** Tag every vector with an anomalyScore, fusing flow anomaly with
+         *  depth closeness from the DepthAnythingV2 transformer.
+         *  depth may be nullptr or have valid=false, in which case this
+         *  falls back to the flow-only classify() above.
+         *  The transformer depth signal is the PRIMARY estimator (kDepthWeight),
+         *  with flow providing supplementary motion context (kFlowWeight). */
+        void classify(FlowResult& result, const GridResult& grid,
+                      int width, int height,
+                      const DepthResult* depth) const;
 
     private:
         // Tuning constants
@@ -81,9 +100,30 @@ namespace assistivenav {
         static constexpr float kFloorYThresh        = 0.85f;
         static constexpr float kCeilYThresh         = 0.20f;
 
-        // Relative contribution of each cue to the final score.
+        // Flow-only anomaly weights (used when depth is unavailable).
         static constexpr float kAngleWeight         = 0.50f;
         static constexpr float kMagWeight           = 0.50f;
+
+        // Depth-flow fusion weights.
+        // The transformer is the PRIMARY depth estimator — it captures
+        // closeness information (static obstacles, same-speed movers,
+        // low-texture surfaces) that optical flow alone cannot resolve.
+        // Flow provides supplementary motion context (approaching objects,
+        // angular anomaly from independent movers).
+        static constexpr float kDepthWeight         = 0.65f;
+        static constexpr float kFlowWeight          = 0.35f;
+
+        // Maximum age (in nanoseconds) of a DepthResult before it is
+        // considered stale and ignored.  500ms ≈ 15 frames at 30 FPS.
+        // Beyond this the scene may have changed enough that the depth map
+        // no longer represents the current view.
+        static constexpr int64_t kMaxDepthAgeNs     = 500'000'000LL;
+
+        // Depth closeness threshold: depth values below this (i.e. far from
+        // camera) produce zero depth anomaly.  Expressed as a fraction of the
+        // scene median depth, so 0.0 = median distance.  Vectors at or beyond
+        // the median are "background".
+        static constexpr float kDepthFloorThresh    = 0.10f;
     };
 
 } // namespace assistivenav

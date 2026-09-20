@@ -25,6 +25,14 @@ set_target_properties(openal PROPERTIES
     IMPORTED_LOCATION
         "${OPENAL_DIR}/build-android/${ANDROID_ABI}/libopenal.so")
 
+# ── ONNX Runtime (bundled, extracted from onnxruntime-android AAR) ──────────
+set(ORT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/onnxruntime)
+
+add_library(onnxruntime SHARED IMPORTED)
+set_target_properties(onnxruntime PROPERTIES
+    IMPORTED_LOCATION
+        "${ORT_DIR}/lib/${ANDROID_ABI}/libonnxruntime.so")
+
 add_library(assistivenav SHARED
     FlowEngine.cpp
     GridAnalyzer.cpp
@@ -32,6 +40,8 @@ add_library(assistivenav SHARED
     ImuFusion.cpp
     ObstacleTracker.cpp
     AudioEngine.cpp
+    DepthEstimator.cpp
+    DepthThread.cpp
     jni_bridge.cpp
 )
 
@@ -39,6 +49,7 @@ target_include_directories(assistivenav PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${OpenCV_INCLUDE_DIRS}
     ${OPENAL_DIR}/include
+    ${ORT_DIR}/include
 )
 
 target_link_libraries(assistivenav
@@ -46,4 +57,5 @@ target_link_libraries(assistivenav
     log
     ${OpenCV_LIBS}
     openal
+    onnxruntime
 )

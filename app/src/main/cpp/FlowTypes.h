@@ -68,4 +68,21 @@ namespace assistivenav {
         int64_t timestampNs;
     };
 
+    // Depth estimation output
+    //
+    // Produced by DepthEstimator on a background thread; consumed by
+    // FlowClassifier on the camera thread via a lock-free double buffer.
+    //
+    // depthMap values are min-max normalised to [0, 1] at the model's native
+    // output resolution.  Higher values indicate closer surfaces (the model
+    // outputs inverse depth / disparity, which is then normalised).
+
+    struct DepthResult {
+        std::vector<float> depthMap;  // row-major, model output resolution
+        int     width   = 0;          // depth map width  (e.g. 518)
+        int     height  = 0;          // depth map height (e.g. 518)
+        int64_t timestampNs = 0;      // source frame timestamp
+        bool    valid   = false;      // false until first inference completes
+    };
+
 } // namespace assistivenav
