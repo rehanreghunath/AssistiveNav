@@ -12,7 +12,7 @@ namespace assistivenav {
 
     AudioEngine::AudioEngine()
             : mDevice(nullptr), mContext(nullptr), mNoiseBuffer(0),
-              mSources{}, mSmoothedGain{}, mSmoothedPitch{}, mSmoothedY{},
+              mSources{}, mSmoothedGain{}, mSmoothedPitch{}, mPhase{}, mPos{}, mWasAudible{},
               mReady(false), mDiagFrames(0)
     {
         for (float& p : mSmoothedPitch) p = 1.0f;
@@ -85,16 +85,11 @@ namespace assistivenav {
 
     //  initSources
     //
-    //  Two sources, both started at gain=0 to eliminate per-detection
-    //  startup latency.  Initial Y is 0 (chest height); updateFromObstacles()
-    //  will begin tracking the correct height once flow data arrives.
-
+    //  All sources start at gain=0 to eliminate per-detection startup latency.
 
     void AudioEngine::initSources() {
         alGenSources(kNumSources, mSources.data());
         const ALboolean hasSpatialise = alIsExtensionPresent("AL_SOFT_source_spatialize");
-
-        const float panX[kNumSources] = { -kSideX, kSideX };
 
         for (int i = 0; i < kNumSources; ++i) {
             const ALuint src = mSources[i];
@@ -103,160 +98,97 @@ namespace assistivenav {
             alSourcef (src, AL_GAIN,           0.0f);
             alSourcef (src, AL_PITCH,          1.0f);
             alSourcef (src, AL_ROLLOFF_FACTOR, 0.0f);
-            alSource3f(src, AL_POSITION,       panX[i], 0.0f, kSourceDepth);
+            alSource3f(src, AL_POSITION,       0.0f, 0.0f, -kSourceRadius);
             alSource3f(src, AL_VELOCITY,       0.0f, 0.0f, 0.0f);
             if (hasSpatialise) alSourcei(src, AL_SOURCE_SPATIALIZE_SOFT, AL_TRUE);
             mSmoothedGain[i]  = 0.0f;
             mSmoothedPitch[i] = 1.0f;
-            mSmoothedY[i]     = 0.0f;
+            mPhase[i]         = 0.0f;
+            mPos[i]           = { 0.0f, 0.0f, -kSourceRadius };
+            mWasAudible[i]    = false;
         }
 
         alSourcePlayv(kNumSources, mSources.data());
         const ALenum err = alGetError();
         if (err != AL_NO_ERROR) LOGE("Source init: 0x%x", err);
-        else LOGI("%d sources started silent (left / right)", kNumSources);
+        else LOGI("%d sources started silent", kNumSources);
     }
 
-    //  updateFromObstacles
+    //  updateFromHazards
     //
-    //  PANNING APPROACH - normX, not flow direction:
+    //  POSITION: the hazard's metric (lateral, height, -forward) direction
+    //  scaled to kSourceRadius. Direction only: loudness is set separately.
+    //  On first becoming audible the position snaps instead of gliding from a
+    //  stale value, which would sweep the sound across the head.
     //
-    //    Left weight  = (1 − normX):  1.0 at far left,  0.0 at far right
-    //    Right weight = normX:         0.0 at far left,  1.0 at far right
+    //  PULSE: gain is multiplied by a raised-cosine envelope whose rate rises
+    //  with proximity. It is applied after the gain EMA so the envelope does not
+    //  feed back into the smoothing state.
     //
-    //    Both weights are 0.5 when normX = 0.5 (obstacle directly ahead),
-    //    so a forward obstacle fires both ears at equal gain - the correct
-    //    HRTF percept for a hazard straight ahead.
-    //
-    //    This is immune to flow-direction inversion from head/body rotation
-    //    because normX is the obstacle's position in the frame, not the
-    //    direction its pixels happen to be moving.
-    //
-    //  SUPPRESSION FACTOR:
-    //
-    //    All target gains are multiplied by suppressionFactor before EMA.
-    //    Factor = 1 during normal walking micro-sway; approaches 0 during
-    //    fast head rotation.  The EMA then fades gain smoothly rather than
-    //    cutting abruptly.
-    //
-    //  VERTICAL POSITION:
-    //
-    //    normY = 0 → top of frame (head height) → alY = +0.5
-    //    normY = 0.5 → centre (chest)           → alY =  0.0
-    //    normY = 1 → bottom of frame (floor)    → alY = −0.5
-    //    Formula:  alY = 0.5 − normY
-    //
-    //    Each source's Y is EMA-tracked independently so the percept drifts
-    //    smoothly as the obstacle moves vertically.
-    //
-    //  MULTIPLE OBSTACLES:
-    //
-    //    Iterate all active obstacles.  For each side, track the maximum
-    //    weighted confidence seen (dominant obstacle) and its Y and pitch.
-    //    Using max rather than sum prevents gain from being additive across
-    //    many detections — a cluster of near-zero-confidence ghosts should
-    //    not add up to a loud trigger.
-    //
-    //  PITCH:
-    //
-    //    Derived from obstacle.smoothedMag (anomaly-weighted px/frame).
-    //    Higher values correlate with either faster approach or closer range.
-    //    Pitch is only written when the source is audible to avoid a click
-    //    from a stale value on first activation.
+    //  PITCH: only written while audible so a stale value cannot pop on re-entry.
 
-    void AudioEngine::updateFromObstacles(const ObstacleFrame& frame,
-                                          const float suppressionFactor) {
+    void AudioEngine::updateFromHazards(const HazardFrame& frame, const bool trackingOk,
+                                        const float dtS) {
         if (!mReady) return;
 
-        // Per-source accumulators: dominant gain and corresponding properties.
-        float targetGain [kNumSources] = { 0.0f, 0.0f };
-        float targetY    [kNumSources] = { mSmoothedY[0], mSmoothedY[1] };
-        float targetMag  [kNumSources] = { 0.0f, 0.0f };  // smoothedMag of best obstacle
-
-        for (int i = 0; i < kMaxObstacles; ++i) {
-            const TrackedObstacle& obs = frame.obstacles[i];
-            if (!obs.active) continue;
-
-            // Confidence -> raw gain
-            // Map [kMinConfidence, kFullConfidence] -> [0, 1], then apply
-            // master gain and suppression.  Values below kMinConfidence are
-            // silent regardless of suppression.
-            const float confNorm = std::clamp(
-                    (obs.confidenceScore - kMinConfidence) /
-                    (kFullConfidence     - kMinConfidence),
-                    0.0f, 1.0f);
-            const float rawGain = confNorm * suppressionFactor * kMasterGain;
-
-            if (rawGain < 1e-4f) continue;   // nothing useful to contribute
-
-            // Position → left/right weights (linear pan law)
-            // normX = 0 → all left, normX = 1 → all right, 0.5 → equal
-            const float panLeft  = 1.0f - obs.normX;
-            const float panRight = obs.normX;
-
-            // Vertical position mapping
-            // normY [0..1] (top..bottom) -> alY [+0.5..-0.5] (head..floor).
-            const float alY = 0.5f - obs.normY;
-
-            // Keep only the dominant obstacle per side (maximum weighted gain).
-            // This prevents a swarm of low-confidence ghosts from accumulating.
-            const float leftContrib  = panLeft  * rawGain;
-            const float rightContrib = panRight * rawGain;
-
-            if (leftContrib > targetGain[0]) {
-                targetGain[0] = leftContrib;
-                targetY[0]    = alY;
-                targetMag[0]  = obs.smoothedMag;
-            }
-            if (rightContrib > targetGain[1]) {
-                targetGain[1] = rightContrib;
-                targetY[1]    = alY;
-                targetMag[1]  = obs.smoothedMag;
-            }
-        }
-
-        // Apply to OpenAL sources
-
-        const float panX[kNumSources] = { -kSideX, kSideX };
+        float outGain[kNumSources] = {};
+        float totalGain = 0.0f;
 
         for (int s = 0; s < kNumSources; ++s) {
             const ALuint src = mSources[s];
+            const TrackedHazard& hz = frame.hazards[s];
+            const bool audible = trackingOk && hz.active && hz.audible;
 
-            // Gain
-            mSmoothedGain[s] = kGainAlpha * targetGain[s]
-                               + (1.0f - kGainAlpha) * mSmoothedGain[s];
-            alSourcef(src, AL_GAIN, mSmoothedGain[s]);
+            const float target = audible
+                                 ? std::min(hz.threat * kMasterGain, kMaxSourceGain) : 0.0f;
+            const float a = (target > mSmoothedGain[s]) ? kAttackAlpha : kReleaseAlpha;
+            mSmoothedGain[s] += a * (target - mSmoothedGain[s]);
 
-            // Vertical position
-            mSmoothedY[s] = kYAlpha * targetY[s]
-                            + (1.0f - kYAlpha) * mSmoothedY[s];
-            alSource3f(src, AL_POSITION, panX[s], mSmoothedY[s], kSourceDepth);
+            float envelope = 1.0f;
+            if (audible) {
+                const float dx = hz.lateralM;
+                const float dy = hz.heightM + kEarAboveCameraM;
+                const float dz = -hz.forwardM;
+                const float len = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 0.1f);
+                const float k = kSourceRadius / len;
+                const float tx = dx * k, ty = dy * k, tz = dz * k;
 
-            // Pitch
-            // Map smoothedMag [kPitchMagLow, kPitchMagHigh] -> [kPitchLow, kPitchHigh].
-            // Only applied when audible to prevent a pop on first activation
-            // from a stale pitch accumulated during a previous silent period.
-            if (mSmoothedGain[s] > 0.01f) {
-                const float t = std::clamp(
-                        (targetMag[s] - kPitchMagLow) /
-                        (kPitchMagHigh - kPitchMagLow),
-                        0.0f, 1.0f);
-                const float targetPitch = kPitchLow + t * (kPitchHigh - kPitchLow);
-                mSmoothedPitch[s] = kPitchAlpha * targetPitch
-                                    + (1.0f - kPitchAlpha) * mSmoothedPitch[s];
-                alSourcef(src, AL_PITCH, mSmoothedPitch[s]);
+                if (!mWasAudible[s]) {
+                    mPos[s] = { tx, ty, tz };
+                } else {
+                    mPos[s][0] += kPosAlpha * (tx - mPos[s][0]);
+                    mPos[s][1] += kPosAlpha * (ty - mPos[s][1]);
+                    mPos[s][2] += kPosAlpha * (tz - mPos[s][2]);
+                }
+                alSource3f(src, AL_POSITION, mPos[s][0], mPos[s][1], mPos[s][2]);
+
+                const float rate  = kRateFarHz + hz.proximity * (kRateNearHz - kRateFarHz);
+                const float depth = (hz.kind == HazardKind::Wall) ? kWallPulseDepth : kPulseDepth;
+                mPhase[s] += 6.2831853f * rate * dtS;
+                if (mPhase[s] > 6.2831853f) mPhase[s] -= 6.2831853f;
+                envelope = 1.0f - depth * 0.5f * (1.0f - std::cos(mPhase[s]));
+
+                if (mSmoothedGain[s] > 0.01f) {
+                    const float targetPitch = kPitchFar + hz.proximity * (kPitchNear - kPitchFar);
+                    mSmoothedPitch[s] += kPitchAlpha * (targetPitch - mSmoothedPitch[s]);
+                    alSourcef(src, AL_PITCH, mSmoothedPitch[s]);
+                }
             }
+            mWasAudible[s] = audible;
+
+            outGain[s] = mSmoothedGain[s] * envelope;
+            totalGain += outGain[s];
         }
 
-        // Diagnostics (every ~3 s at 30 fps)
+        const float limiter = (totalGain > kMaxTotalGain) ? kMaxTotalGain / totalGain : 1.0f;
+        for (int s = 0; s < kNumSources; ++s)
+            alSourcef(mSources[s], AL_GAIN, outGain[s] * limiter);
+
         if (++mDiagFrames >= 90) {
             mDiagFrames = 0;
-            LOGI("Obstacle audio | active=%d suppression=%.2f | "
-                 "left  g=%.3f p=%.2f y=%.2f | "
-                 "right g=%.3f p=%.2f y=%.2f",
-                 frame.activeCount, suppressionFactor,
-                 mSmoothedGain[0], mSmoothedPitch[0], mSmoothedY[0],
-                 mSmoothedGain[1], mSmoothedPitch[1], mSmoothedY[1]);
+            LOGI("Hazard audio | active=%d tracking=%d | g=%.2f %.2f %.2f %.2f",
+                 frame.activeCount, trackingOk ? 1 : 0,
+                 mSmoothedGain[0], mSmoothedGain[1], mSmoothedGain[2], mSmoothedGain[3]);
             const ALenum alErr = alGetError();
             if (alErr != AL_NO_ERROR) LOGE("OpenAL error: 0x%x", alErr);
         }

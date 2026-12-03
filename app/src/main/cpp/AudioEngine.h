@@ -1,6 +1,6 @@
 #pragma once
 
-#include "FlowTypes.h"
+#include "DepthTypes.h"
 
 #include <AL/al.h>
 #include <AL/alc.h>
@@ -17,54 +17,21 @@ namespace assistivenav {
 
     // AudioEngine
     //
-    // Produces spatial audio cues from a list of temporally stable, classified
-    // obstacle detections provided by ObstacleTracker.
+    // One looping noise source per tracker slot, placed at the hazard's real
+    // direction so HRTF supplies azimuth and elevation. Loudness is NOT left to
+    // OpenAL's distance model (AL_NONE): gain, pitch and pulse rate are all
+    // derived from the metric range so the mapping is deterministic and capped
+    // for hearing safety.
     //
-    // SIDE SELECTION — position, not flow direction:
-    //   The previous design derived which ear to fire from cos(meanAngle) of
-    //   the optical flow.  This was broken when the user turned: background
-    //   objects produce rightward flow when the user turns left, so the "right"
-    //   source fired for an obstacle actually on the user's left.
+    //   gain   <- hazard threat (proximity x walking-corridor weight x TTC)
+    //   pitch  <- proximity
+    //   pulse  <- proximity (parking-sensor style); walls pulse far less so a
+    //             continuous hiss reads as "wall" and a beeping one as "pole/object"
     //
-    //   The fix: use obstacle.normX, the horizontal centroid of the detected
-    //   blob in the camera frame.  An obstacle at normX = 0.2 is physically
-    //   to the left of frame centre regardless of how it is moving.  This is
-    //   immune to flow-direction inversion caused by head/body rotation.
+    // The listener is fixed at the origin facing -Z: the sound field is
+    // chest-relative, matching a chest-mounted camera.
     //
-    //   Linear pan law: left gain  = confidence x (1 − normX)
-    //                   right gain = confidence x normX
-    //   A centre obstacle (normX ≈ 0.5) fires both ears equally, which is the
-    //   correct percept for a hazard directly ahead.
-    //
-    // ROTATION SUPPRESSION - suppressionFactor from ImuFusion:
-    //   AudioEngine receives a suppressionFactor ∈ [0, 1] computed from the
-    //   angular velocity estimated by ImuFusion.  All target gains are
-    //   multiplied by this factor, smoothly silencing the sources during fast
-    //   user rotation.  This eliminates false triggers caused by head turning
-    //   even when ImuFusion's flow compensation is imperfect.
-    //
-    //   suppressionFactor = 1 at low rotation (< kSoftRotThreshRad)
-    //   suppressionFactor = 0 at fast rotation (> kHardRotThreshRad)
-    //
-    // TEMPORAL STABILITY:
-    //   ObstacleTracker's 5-frame age gate and confidence threshold
-    //   (kMinBlobAnomaly) ensure only persistent detections reach this class.
-    //   No additional gating is needed inside AudioEngine; the conservative
-    //   kMinConfidence threshold here is a second line of defence.
-    //
-    // PITCH:
-    //   Modulated by obstacle.smoothedMag, which is the EMA-filtered
-    //   anomaly-weighted flow magnitude.  Higher values indicate either a
-    //   faster-moving or closer obstacle, both of which warrant more urgency.
-    //
-    // VERTICAL POSITION:
-    //   Each source's Y position tracks obstacle.normY, giving HRTF a
-    //   vertical cue so the user can distinguish a head-level obstacle from a
-    //   floor-level one.
-    //
-    // SOURCE LAYOUT (2 sources):
-    //   Source 0 — left  position (−kSideX, smoothedY0, kSourceDepth)
-    //   Source 1 — right position (+kSideX, smoothedY1, kSourceDepth)
+    // Fail-safe: if tracking is not valid every source fades to silence.
 
     class AudioEngine {
     public:
@@ -74,19 +41,10 @@ namespace assistivenav {
         AudioEngine(const AudioEngine&)            = delete;
         AudioEngine& operator=(const AudioEngine&) = delete;
 
-        /** PRIMARY audio update.
-         *
-         *  frame           — from ObstacleTracker::update(); only obstacles
-         *                    with active=true and age≥kMinAgeForAudio reach
-         *                    this method.
-         *  suppressionFactor — ∈ [0,1]; 1 = no suppression, 0 = fully silent.
-         *                    Computed by jni_bridge from ImuFusion::
-         *                    rotationRateRadPerSec().  Scales all gains before
-         *                    EMA smoothing so the fade-out is gradual.
-         *
-         *  Must not allocate heap memory (called from camera executor thread). */
-        void updateFromObstacles(const ObstacleFrame& frame,
-                                 float suppressionFactor);
+        /** Update all sources from the tracker output. dtS is the time since the
+         *  previous call (drives the pulse phase). Must not allocate heap memory
+         *  (called from the GL/camera thread). */
+        void updateFromHazards(const HazardFrame& frame, bool trackingOk, float dtS);
 
         bool isReady() const { return mReady; }
 
@@ -95,53 +53,43 @@ namespace assistivenav {
         ALCcontext* mContext;
         ALuint      mNoiseBuffer;
 
-        static constexpr int kNumSources = 2;   // 0 = left, 1 = right
+        static constexpr int kNumSources = kMaxHazards;
         std::array<ALuint, kNumSources> mSources;
         std::array<float,  kNumSources> mSmoothedGain;
         std::array<float,  kNumSources> mSmoothedPitch;
-        // Vertical position of each source, EMA-tracked independently.
-        // Allows the cue to convey whether the obstacle is at head,
-        // chest, or floor height without the audio jumping discontinuously.
-        std::array<float,  kNumSources> mSmoothedY;
+        std::array<float,  kNumSources> mPhase;
+        std::array<std::array<float, 3>, kNumSources> mPos;
+        std::array<bool,   kNumSources> mWasAudible;
 
         bool mReady;
         int  mDiagFrames;
 
-        // Geometry
         // AL coordinate system: +Y = up, -Z = forward, listener at origin.
-        static constexpr float kSourceDepth = -1.5f;
-        static constexpr float kSideX       = 1.0f;
+        static constexpr float kSourceRadius     = 1.5f;
+        // Ears sit roughly this far above a chest-mounted camera.
+        static constexpr float kEarAboveCameraM  = 0.30f;
 
-        // Confidence → gain mapping
-        // Confidence is ObstacleTracker's EMA-smoothed mean anomaly score.
-        // kMinConfidence matches ObstacleTracker::kMinBlobAnomaly so the
-        // second-order gate is never looser than the first.
-        static constexpr float kMinConfidence   = 0.30f;  // below → silent
-        static constexpr float kFullConfidence  = 0.75f;  // above → max gain
+        // Hearing safety: per-source and summed gain are capped so overlapping
+        // hazards cannot add up to a painful level.
+        static constexpr float kMasterGain       = 0.50f;
+        static constexpr float kMaxSourceGain    = 0.45f;
+        static constexpr float kMaxTotalGain     = 0.80f;
 
-        static constexpr float kMasterGain      = 0.65f;
+        static constexpr float kAttackAlpha      = 0.35f;
+        static constexpr float kReleaseAlpha     = 0.15f;
+        static constexpr float kPosAlpha         = 0.40f;
 
-        // EMA weight for gain updates (~4-frame window at 30 fps).
-        static constexpr float kGainAlpha       = 0.18f;
+        static constexpr float kPitchFar         = 0.80f;
+        static constexpr float kPitchNear        = 1.50f;
+        static constexpr float kPitchAlpha       = 0.15f;
 
-        // EMA weight for vertical position tracking (deliberately slower than
-        // gain so the Y cue settles smoothly even when only one obstacle is hot).
-        static constexpr float kYAlpha          = 0.10f;
+        static constexpr float kRateFarHz        = 1.5f;
+        static constexpr float kRateNearHz       = 5.0f;
+        static constexpr float kPulseDepth       = 0.65f;
+        static constexpr float kWallPulseDepth   = 0.15f;
 
-        // Pitch mapping (smoothedMag → urgency)
-        // smoothedMag is the anomaly-weighted flow magnitude (px/frame).
-        // Higher value → obstacle is either closer or approaching faster.
-        // This avoids a TTC-to-pitch conversion that could be undefined when
-        // smoothedMag is near zero.
-        static constexpr float kPitchMagLow     = 2.0f;   // slow/distant → kPitchLow
-        static constexpr float kPitchMagHigh    = 12.0f;  // fast/close   → kPitchHigh
-        static constexpr float kPitchLow        = 0.80f;
-        static constexpr float kPitchHigh       = 1.40f;
-        static constexpr float kPitchAlpha      = 0.15f;
-
-        // Noise buffer
-        static constexpr int   kSampleRate  = 44100;
-        static constexpr int   kNoiseFrames = 44100;
+        static constexpr int   kSampleRate  = 48000;
+        static constexpr int   kNoiseFrames = 48000;
         static constexpr float kHpAlpha     = 0.9715f;
 
         void initOpenAL();

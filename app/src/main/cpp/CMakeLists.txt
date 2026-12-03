@@ -12,8 +12,6 @@ add_compile_options(
     -fvisibility=hidden
 )
 
-find_package(OpenCV REQUIRED core imgproc video)
-
 if(NOT DEFINED OPENAL_DIR)
     message(FATAL_ERROR
         "OPENAL_DIR is not set.\n"
@@ -26,24 +24,19 @@ set_target_properties(openal PROPERTIES
         "${OPENAL_DIR}/build-android/${ANDROID_ABI}/libopenal.so")
 
 add_library(assistivenav SHARED
-    FlowEngine.cpp
-    GridAnalyzer.cpp
-    FlowClassifier.cpp
-    ImuFusion.cpp
-    ObstacleTracker.cpp
+    DepthEngine.cpp
+    HazardTracker.cpp
     AudioEngine.cpp
     jni_bridge.cpp
 )
 
 target_include_directories(assistivenav PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${OpenCV_INCLUDE_DIRS}
     ${OPENAL_DIR}/include
 )
 
 target_link_libraries(assistivenav
     android
     log
-    ${OpenCV_LIBS}
     openal
 )

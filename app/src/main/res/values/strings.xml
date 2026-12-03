@@ -4,4 +4,11 @@
     <string name="stop">STOP</string>
     <string name="waiting">Waiting...</string>
 
+    <string name="speak_started">Navigation started</string>
+    <string name="speak_stopped">Navigation stopped</string>
+    <string name="speak_initializing">Move the phone slowly to start tracking</string>
+    <string name="speak_tracking_lost">Tracking lost. Stop and move slowly</string>
+    <string name="speak_depth_sparse">Depth unreliable. Obstacles may be missed. Use your cane</string>
+    <string name="speak_ready">Ready</string>
+    <string name="arcore_failed">Could not start ARCore</string>
 </resources>

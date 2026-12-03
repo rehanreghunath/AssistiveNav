@@ -1,282 +1,190 @@
 #include <jni.h>
 #include <android/log.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
-#include "FlowEngine.h"
-#include "GridAnalyzer.h"
-#include "ImuFusion.h"
-#include "ObstacleTracker.h"
+#include "DepthEngine.h"
+#include "HazardTracker.h"
 #include "AudioEngine.h"
-#include "FlowClassifier.h"
 
 #define LOG_TAG "JNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-static std::unique_ptr<assistivenav::FlowEngine>      gPipeline;
-static std::unique_ptr<assistivenav::GridAnalyzer>    gGridAnalyzer;
-static std::unique_ptr<assistivenav::ImuFusion>       gImuFusion;
-static std::unique_ptr<assistivenav::ObstacleTracker> gObstacleTracker;
-static std::unique_ptr<assistivenav::AudioEngine>     gAudioEngine;
-static std::unique_ptr<assistivenav::FlowResult>      gLastResult;
-static std::unique_ptr<assistivenav::GridResult>      gLastGridResult;
-static std::unique_ptr<assistivenav::FlowClassifier>  gFlowClassifier;
+static std::unique_ptr<assistivenav::DepthEngine>    gDepth;
+static std::unique_ptr<assistivenav::HazardTracker>  gTracker;
+static std::unique_ptr<assistivenav::AudioEngine>    gAudio;
 
-static std::mutex gPipelineMutex;
+static std::mutex gMutex;
+static int64_t    gPrevTimestampNs = 0;
 
-static constexpr int kGridResultFloats = 9 * 5 + 3;  // 48
+static constexpr int kCamFloats  = 22;
+static constexpr int kStatFloats = 5;
+
+enum : int { kStatusOk = 0, kStatusDepthSparse = 1, kStatusTrackingLost = 2 };
 
 //
-//  computeSuppressionFactor
+//  writeAudioConfig
 //
-//  Maps ImuFusion's angular velocity estimate to a [0, 1] suppression
-//  multiplier that AudioEngine applies to all target gains.
-//
-//  Design intent — three zones:
-//    [0, kSoftThresh]      normal walking, slow head adjustment → no suppression
-//    [kSoftThresh, kHardThresh]  moderate turn (looking around) → linear ramp down
-//    [kHardThresh, ∞)     rapid head/body turn                 → fully silent
-//
-//  Threshold rationale (rad/s):
-//    Walking micro-sway: < 0.15 rad/s  (< 9°/s)
-//    Casual look around: 0.3 – 0.8 rad/s  (17 – 46°/s)
-//    Fast head snap:     > 1.2 rad/s   (> 69°/s)
-//
-//  Setting kSoftThresh at 0.30 leaves normal ambulation untouched.
-//  Setting kHardThresh at 1.20 ensures any deliberate scan suppresses audio.
+//  OpenAL-Soft reads an extra config file named by ALSOFT_CONF. A 480-frame
+//  period with 2 periods at 48 kHz gives ~20 ms of output buffering. The
+//  backend may clamp these values; the file only requests them.
 //
 
-static float computeSuppressionFactor(const float rotRateRadPerSec) {
-    static constexpr float kSoftThresh = 0.30f;   // ~17°/s — suppression begins
-    static constexpr float kHardThresh = 1.20f;   // ~69°/s — fully silent
-
-    if (rotRateRadPerSec >= kHardThresh) return 0.0f;
-    if (rotRateRadPerSec <= kSoftThresh) return 1.0f;
-    return 1.0f - (rotRateRadPerSec - kSoftThresh) / (kHardThresh - kSoftThresh);
+static void writeAudioConfig(const char* dir) {
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/alsoft.conf", dir);
+    FILE* f = std::fopen(path, "w");
+    if (!f) { LOGE("Cannot write %s", path); return; }
+    std::fputs("[general]\nfrequency=48000\nperiod_size=480\nperiods=2\n", f);
+    std::fclose(f);
+    setenv("ALSOFT_CONF", path, 1);
 }
 
 extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_rehanreghunath_assistivenav_FlowBridge_nativeInit(
-        JNIEnv* /*env*/, jobject /*thiz*/, jint width, jint height) {
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
+        JNIEnv* env, jobject /*thiz*/, jstring cacheDir) {
+    std::lock_guard<std::mutex> lock(gMutex);
 
-    gPipeline        = std::make_unique<assistivenav::FlowEngine>(
-            static_cast<int>(width), static_cast<int>(height));
-    gGridAnalyzer    = std::make_unique<assistivenav::GridAnalyzer>(
-            static_cast<int>(width), static_cast<int>(height));
-    gImuFusion       = std::make_unique<assistivenav::ImuFusion>(
-            static_cast<int>(width), static_cast<int>(height));
-    gObstacleTracker = std::make_unique<assistivenav::ObstacleTracker>(
-            static_cast<int>(width), static_cast<int>(height));
-    gAudioEngine     = std::make_unique<assistivenav::AudioEngine>();
-    gFlowClassifier  = std::make_unique<assistivenav::FlowClassifier>();
+    const char* dir = cacheDir ? env->GetStringUTFChars(cacheDir, nullptr) : nullptr;
+    if (dir) {
+        writeAudioConfig(dir);
+        env->ReleaseStringUTFChars(cacheDir, dir);
+    }
 
-    if (!gAudioEngine->isReady()) {
+    gDepth   = std::make_unique<assistivenav::DepthEngine>();
+    gTracker = std::make_unique<assistivenav::HazardTracker>();
+    gAudio   = std::make_unique<assistivenav::AudioEngine>();
+    gPrevTimestampNs = 0;
+
+    if (!gAudio->isReady()) {
         LOGE("AudioEngine init failed — continuing without audio");
     }
-    LOGI("All subsystems init %dx%d", (int)width, (int)height);
-}
-
-JNIEXPORT void JNICALL
-Java_com_rehanreghunath_assistivenav_FlowBridge_nativeSetFocalLength(
-        JNIEnv* /*env*/, jobject /*thiz*/, jfloat focalLengthPx) {
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
-    if (gImuFusion) gImuFusion->setFocalLength(static_cast<float>(focalLengthPx));
+    LOGI("All subsystems init");
 }
 
 //
-//  nativeUpdateImu  — sensor callback
+//  nativeProcessDepth — full pipeline for one ARCore frame
 //
-//  ImuFusion uses atomic double-buffering internally (mReadIdx, mHasData), so updateRotation() is
-//  safe to call from the sensor thread concurrently with compensate()
-//  on the camera thread.
+//    DepthEngine (unproject, floor, cluster)
+//      → HazardTracker (match, smooth, TTC, threat)
+//      → AudioEngine::updateFromHazards
 //
-//  nativeInit / nativeDestroy write gImuFusion itself.  Those are lifecycle events that run on the UI thread;
-//  the SensorEventListener is unregistered in onPause() before onDestroy()
-//  calls stopPipeline(), so in practice gImuFusion is always valid here.
-//  The null check below guards the residual theoretical window.
+//  Buffers are direct ByteBuffers read in place: no JNI array copies or
+//  allocations on the hot path. cam layout (22 floats):
+//    [0..15] camera-to-world matrix (column-major), [16..19] fx fy cx cy,
+//    [20..21] image width/height the intrinsics belong to.
+//  outStats (5 floats): status, nearest corridor hazard (m, 0 = none),
+//    valid-depth fraction, floor height (m), audible hazard count.
+//
+//  If a buffer fails validation the depth is dropped (treated as "no depth"),
+//  never guessed: that path ends in silence plus a spoken warning.
 //
 
 JNIEXPORT void JNICALL
-Java_com_rehanreghunath_assistivenav_FlowBridge_nativeUpdateImu(
+Java_com_rehanreghunath_assistivenav_FlowBridge_nativeProcessDepth(
         JNIEnv* env, jobject /*thiz*/,
-        jfloatArray quaternion, jlong timestampNs) {
-    if (!quaternion) return;
-    const jsize len = env->GetArrayLength(quaternion);
-    if (len < 4) return;
+        jobject depthBuf, jobject confBuf,
+        jint width, jint height, jint depthStride, jint confStride,
+        jfloatArray camArr, jlong timestampNs, jboolean trackingOk,
+        jfloatArray outStats) {
 
-    jfloat q[5] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
-    env->GetFloatArrayRegion(quaternion, 0, std::min(len, static_cast<jsize>(5)), q);
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (!gDepth || !gTracker || !gAudio) return;
 
-    if (gImuFusion)
-        gImuFusion->updateRotation(q[0], q[1], q[2], q[3],
-                                   static_cast<int64_t>(timestampNs));
-}
+    jfloat cam[kCamFloats];
+    env->GetFloatArrayRegion(camArr, 0, kCamFloats, cam);
 
-//  nativeProcessFrame — full pipeline
-//
-//  Audio trigger path (restored and extended):
-//
-//    FlowEngine → ImuFusion(compensate) → GridAnalyzer
-//      → FlowClassifier (anomalyScore per vector)
-//      → ObstacleTracker (blob persistence, age gate, confidence gate)
-//      → computeSuppressionFactor(ImuFusion::rotationRateRadPerSec())
-//      → AudioEngine::updateFromObstacles(frame, suppressionFactor)
-//
-//    SIDE SELECTION: AudioEngine uses obstacle.normX (blob centroid X)
-//    for left/right panning.  This is immune to the flow-direction inversion
-//    that occurred when the user turned: background objects generate flow in
-//    the opposite direction to the user's motion, whereas the obstacle's
-//    pixel position in the frame correctly reflects its real-world side.
-//
-//    TEMPORAL STABILITY: ObstacleTracker requires an obstacle to persist for
-//    kMinAgeForAudio=5 frames and maintain confidenceScore≥kMinBlobAnomaly=0.3.
-//    Single-frame flow bursts (specular reflections, door openings) do not fire.
-//
-//    ROTATION SUPPRESSION: suppressionFactor ramps to 0 when ImuFusion detects
-//    angular velocity > kSoftThresh rad/s.  This eliminates false triggers from
-//    head/body turns even when the homography compensation leaves residuals.
-//
-//    EGO-MOTION REJECTION: FlowClassifier's anomalyScore (angular + magnitude
-//    anomaly relative to the FOE) ensures ObstacleTracker only promotes blobs
-//    whose vectors deviate from the background ego-motion pattern.  Floor
-//    texture and distant static walls receive low anomaly and are suppressed
-//    at the activity-grid stage.
-//
+    const int64_t ts = static_cast<int64_t>(timestampNs);
+    const float dtS = (gPrevTimestampNs != 0)
+            ? std::clamp(static_cast<float>(ts - gPrevTimestampNs) * 1e-9f, 0.005f, 0.25f)
+            : 0.033f;
+    gPrevTimestampNs = ts;
 
-JNIEXPORT jfloatArray JNICALL
-Java_com_rehanreghunath_assistivenav_FlowBridge_nativeProcessFrame(
-        JNIEnv* env, jobject /*thiz*/,
-        jbyteArray yPlane, jint width, jint height, jint rowStride, jlong timestampNs) {
+    const bool tracking = (trackingOk == JNI_TRUE);
 
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
-    if (!gPipeline) { LOGE("processFrame before init"); return nullptr; }
+    assistivenav::DepthStats  stats{};
+    assistivenav::HazardFrame hazards{};
 
-    jbyte* yData = env->GetByteArrayElements(yPlane, nullptr);
-    if (!yData) return nullptr;
-
-    assistivenav::FlowResult result = gPipeline->processFrame(
-            reinterpret_cast<const uint8_t*>(yData),
-            static_cast<int>(rowStride),
-            static_cast<int64_t>(timestampNs));
-
-    env->ReleaseByteArrayElements(yPlane, yData, JNI_ABORT);
-
-    if (!result.isFirstFrame) {
-        // Step 1: Remove rotation ego-motion from every flow vector.
-        //         Also updates ImuFusion's internal angular-velocity estimate.
-        if (gImuFusion) gImuFusion->compensate(result);
-
-        // Step 2: Grid analysis — RANSAC FOE + per-cell metrics + temporal baseline.
-        assistivenav::GridResult gridResult{};
-        if (gGridAnalyzer) {
-            gridResult      = gGridAnalyzer->analyze(result);
-            gLastGridResult = std::make_unique<assistivenav::GridResult>(gridResult);
+    if (tracking) {
+        assistivenav::DepthImage img;
+        if (depthBuf && confBuf && width > 0 && height > 0) {
+            const auto* d = static_cast<const uint8_t*>(env->GetDirectBufferAddress(depthBuf));
+            const auto* c = static_cast<const uint8_t*>(env->GetDirectBufferAddress(confBuf));
+            const jlong dCap = env->GetDirectBufferCapacity(depthBuf);
+            const jlong cCap = env->GetDirectBufferCapacity(confBuf);
+            if (d && c &&
+                dCap >= static_cast<jlong>(depthStride) * height &&
+                cCap >= static_cast<jlong>(confStride)  * height) {
+                img.depth = d;
+                img.conf  = c;
+                img.depthStrideBytes = depthStride;
+                img.confStrideBytes  = confStride;
+                img.width  = width;
+                img.height = height;
+            } else {
+                LOGE("Depth buffers invalid: direct=%d/%d cap=%lld/%lld",
+                     d != nullptr, c != nullptr,
+                     static_cast<long long>(dCap), static_cast<long long>(cCap));
+            }
         }
 
-        // Step 3: Assign anomalyScore to each vector.
-        //         Score = 0 → consistent with background ego-motion (floor, wall)
-        //         Score = 1 → independent of ego-motion (close obstacle, mover)
-        //         Requires gridResult for the FOE estimate.
-        if (gFlowClassifier) {
-            gFlowClassifier->classify(result, gridResult,
-                                      static_cast<int>(width),
-                                      static_cast<int>(height));
-        }
+        assistivenav::CameraGeometry geo;
+        std::memcpy(geo.camToWorld, cam, 16 * sizeof(float));
+        geo.fx = cam[16]; geo.fy = cam[17];
+        geo.cx = cam[18]; geo.cy = cam[19];
+        geo.imageWidth = cam[20]; geo.imageHeight = cam[21];
 
-        // Step 4: Blob detection, temporal matching, age-gate, confidence-gate.
-        //         ObstacleFrame.obstacles[i].active == true only when the blob
-        //         has survived kMinAgeForAudio frames AND confidenceScore ≥ threshold.
-        assistivenav::ObstacleFrame obstacleFrame{};
-        if (gObstacleTracker) {
-            obstacleFrame = gObstacleTracker->update(result, gridResult);
-        }
+        if (geo.fx <= 0.0f || geo.fy <= 0.0f || geo.imageWidth <= 0.0f || geo.imageHeight <= 0.0f)
+            img.depth = nullptr;
 
-        // Step 5: Rotation suppression.
-        //         Angular velocity is derived from the delta quaternion computed
-        //         in step 1 — no extra sensor, no extra JNI call.
-        const float rotRate = gImuFusion ? gImuFusion->rotationRateRadPerSec() : 0.0f;
-        const float suppressionFactor = computeSuppressionFactor(rotRate);
-
-        // Step 6: Spatial audio.
-        //         Side selection is based on obstacle normX (frame position),
-        //         not flow direction, so it is correct during and after rotation.
-        if (gAudioEngine) {
-            gAudioEngine->updateFromObstacles(obstacleFrame, suppressionFactor);
-        }
+        assistivenav::ClusterFrame clusters;
+        gDepth->process(img, geo, clusters, stats);
+        hazards = gTracker->update(clusters, ts);
+    } else {
+        gTracker->reset();
     }
 
-    gLastResult = std::make_unique<assistivenav::FlowResult>(result);
+    gAudio->updateFromHazards(hazards, tracking, dtS);
 
-    const float stats[3] = {
-            static_cast<float>(result.trackedCount),
-            static_cast<float>(result.totalPts),
-            result.globalMeanMag
+    int status = kStatusOk;
+    if (!tracking)             status = kStatusTrackingLost;
+    else if (stats.depthSparse) status = kStatusDepthSparse;
+
+    const jfloat out[kStatFloats] = {
+            static_cast<float>(status),
+            hazards.nearestCorridorM,
+            stats.validFraction,
+            stats.floorHeightM,
+            static_cast<float>(hazards.activeCount)
     };
-    jfloatArray out = env->NewFloatArray(3);
-    if (out) env->SetFloatArrayRegion(out, 0, 3, stats);
-    return out;
+    env->SetFloatArrayRegion(outStats, 0, kStatFloats, out);
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_com_rehanreghunath_assistivenav_FlowBridge_nativeGetRgbaFrame(
-        JNIEnv* env, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
-    if (!gPipeline || !gLastResult) return nullptr;
-    const std::vector<uint8_t> rgba = gPipeline->renderToRgba(*gLastResult);
-    jbyteArray out = env->NewByteArray(static_cast<jsize>(rgba.size()));
-    if (out)
-        env->SetByteArrayRegion(out, 0, static_cast<jsize>(rgba.size()),
-                                reinterpret_cast<const jbyte*>(rgba.data()));
-    return out;
-}
-
-JNIEXPORT jfloatArray JNICALL
-Java_com_rehanreghunath_assistivenav_FlowBridge_nativeGetGridResult(
-        JNIEnv* env, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
-    if (!gLastGridResult) return nullptr;
-
-    float buf[kGridResultFloats] = {};
-    for (int i = 0; i < 9; ++i) {
-        const assistivenav::CellMetrics& c = gLastGridResult->cells[i];
-        const int base = i * 5;
-        buf[base + 0] = c.meanMag;
-        buf[base + 1] = c.meanAngle;
-        buf[base + 2] = c.dangerScore;
-        buf[base + 3] = c.ttc;
-        buf[base + 4] = static_cast<float>(c.sampleCount);
-    }
-    buf[45] = gLastGridResult->foeX;
-    buf[46] = gLastGridResult->foeY;
-    buf[47] = gLastGridResult->foeValid ? 1.0f : 0.0f;
-
-    jfloatArray out = env->NewFloatArray(kGridResultFloats);
-    if (out) env->SetFloatArrayRegion(out, 0, kGridResultFloats, buf);
-    return out;
-}
-
-JNIEXPORT void JNICALL
-Java_com_rehanreghunath_assistivenav_FlowBridge_nativeSetRenderRotation(
-        JNIEnv* /*env*/, jobject /*thiz*/, jint degrees) {
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
-    if (gPipeline) gPipeline->setRenderRotation(static_cast<int>(degrees));
+JNIEXPORT jboolean JNICALL
+Java_com_rehanreghunath_assistivenav_FlowBridge_nativeRenderDebug(
+        JNIEnv* env, jobject /*thiz*/, jobject dstBuf, jint rotationDegrees) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (!gDepth || !dstBuf) return JNI_FALSE;
+    auto* dst = static_cast<uint8_t*>(env->GetDirectBufferAddress(dstBuf));
+    const jlong cap = env->GetDirectBufferCapacity(dstBuf);
+    if (!dst) return JNI_FALSE;
+    return gDepth->renderDebugRgba(dst, static_cast<int64_t>(cap),
+                                   static_cast<int>(rotationDegrees)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_rehanreghunath_assistivenav_FlowBridge_nativeDestroy(
         JNIEnv* /*env*/, jobject /*thiz*/) {
-    std::lock_guard<std::mutex> lock(gPipelineMutex);
-    gFlowClassifier.reset();
-    gAudioEngine.reset();
-    gObstacleTracker.reset();
-    gGridAnalyzer.reset();
-    gImuFusion.reset();
-    gPipeline.reset();
-    gLastResult.reset();
-    gLastGridResult.reset();
+    std::lock_guard<std::mutex> lock(gMutex);
+    gAudio.reset();
+    gTracker.reset();
+    gDepth.reset();
     LOGI("All native resources destroyed");
 }
 

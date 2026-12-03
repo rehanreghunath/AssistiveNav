@@ -1,90 +1,61 @@
 package com.rehanreghunath.assistivenav
 
+import java.nio.ByteBuffer
+
 object FlowBridge {
     init {
         System.loadLibrary("assistivenav")
     }
 
-    /** Create the C++ FlowEngine, GridAnalyzer, and ImuFusion.
-     *  Call once when the camera resolution is known.
-     *  After this returns, call [nativeSetFocalLength] with the real lens data
-     *  before the first camera frame is submitted. */
-    external fun nativeInit(width: Int, height: Int)
-    /**
-     * Override the focal length used for IMU rotation compensation.
-     *
-     * The default fallback (500 px) is a rough estimate for 640×480 at ~65° HFOV.
-     * Providing the real value eliminates the systematic residual flow visible on
-     * stationary scenes during head movement.
-     *
-     * Compute it from [android.hardware.camera2.CameraCharacteristics]:
-     *   val fMm   = characteristics.get(LENS_INFO_AVAILABLE_FOCAL_LENGTHS)!![0]
-     *   val sizeW = characteristics.get(SENSOR_INFO_PHYSICAL_SIZE)!!.width   // mm
-     *   val fPx   = fMm * (imageWidthPx / sizeW)
-     *
-     * Call once from the main thread after [nativeInit] and before the first
-     * camera frame.  Values outside [100, 5000] px are silently ignored.
-     *
-     * @param focalLengthPx  f_mm × (image_width_px / sensor_width_mm)
-     */
-    external fun nativeSetFocalLength(focalLengthPx: Float)
+    const val CAM_FLOATS  = 22
+    const val STAT_FLOATS = 5
+
+    const val STAT_STATUS    = 0
+    const val STAT_CORRIDOR  = 1
+    const val STAT_VALID     = 2
+    const val STAT_FLOOR     = 3
+    const val STAT_HAZARDS   = 4
+
+    const val STATUS_OK      = 0
+    const val STATUS_SPARSE  = 1
+    const val STATUS_LOST    = 2
+
+    /** Create DepthEngine, HazardTracker and AudioEngine. cacheDir receives the
+     *  generated OpenAL-Soft config. Call from the GL thread: OpenAL start-up
+     *  is too slow for the main thread. */
+    external fun nativeInit(cacheDir: String)
 
     /**
-     * Deliver a rotation-vector sensor event to the IMU fusion layer.
+     * Process one ARCore frame.
      *
-     * Call this from your SensorEventListener on every TYPE_ROTATION_VECTOR
-     * event.  Pass [event.values] directly — the array is [x, y, z, w] (unit
-     * quaternion) and may optionally carry a 5th element (heading accuracy)
-     * which is ignored by the native side.
-     *
-     * @param quaternion FloatArray of length 4 or 5 from SensorEvent.values
-     * @param timestampNs event.timestamp from the SensorEvent
+     * @param depth       direct buffer of the raw depth image (16-bit mm), or null if none yet
+     * @param confidence  direct buffer of the raw depth confidence image (8-bit), or null
+     * @param width       depth image width
+     * @param height      depth image height
+     * @param depthStride depth row stride in bytes
+     * @param confStride  confidence row stride in bytes
+     * @param cam         [0..15] Pose.toMatrix(), [16..19] fx fy cx cy, [20..21] image w/h
+     * @param timestampNs Frame.getTimestamp()
+     * @param trackingOk  Camera.trackingState == TRACKING
+     * @param outStats    filled with STAT_* values
      */
-    external fun nativeUpdateImu(quaternion: FloatArray, timestampNs: Long)
-
-    /**
-     * Process one camera frame.
-     *
-     * @param yPlane     Raw bytes of the Y-plane from YUV_420_888
-     * @param width      Frame width in pixels
-     * @param height     Frame height in pixels
-     * @param rowStride  Bytes per row (may be > width due to hardware padding)
-     * @param timestampNs Frame timestamp from CameraX in nanoseconds
-     * @return Float[3] = [trackedCount, totalPts, globalMeanMag]. Null on error.
-     */
-    external fun nativeProcessFrame(
-        yPlane: ByteArray,
+    external fun nativeProcessDepth(
+        depth: ByteBuffer?,
+        confidence: ByteBuffer?,
         width: Int,
         height: Int,
-        rowStride: Int,
-        timestampNs: Long
-    ): FloatArray?
+        depthStride: Int,
+        confStride: Int,
+        cam: FloatArray,
+        timestampNs: Long,
+        trackingOk: Boolean,
+        outStats: FloatArray
+    )
 
-    /** Returns the RGBA overlay for the last processed frame, or null if not ready. */
-    external fun nativeGetRgbaFrame(): ByteArray?
+    /** Fill dst (direct, width*height*4 bytes) with the colour-coded last frame,
+     *  rotated clockwise by rotationDegrees. False if nothing to draw. */
+    external fun nativeRenderDebug(dst: ByteBuffer, rotationDegrees: Int): Boolean
 
-    /**
-     * Returns per-cell grid analysis for the last processed frame (IMU-compensated).
-     *
-     * Layout — 48 floats flat (unchanged):
-     *   Indices 0..44 — 9 cells × 5 floats, row-major [0]=top-left [8]=bottom-right
-     *     [base+0]  meanMag      (px/frame)
-     *     [base+1]  meanAngle    (radians, −π..π)
-     *     [base+2]  dangerScore  (0..1) — now includes temporal-anomaly boost (issue 2)
-     *     [base+3]  ttc          (frames; 0 = no motion)
-     *     [base+4]  sampleCount  (cast to float)
-     *   Index 45 — foeX      (normalised 0..1) — now RANSAC-estimated (issue 1)
-     *   Index 46 — foeY      (normalised 0..1)
-     *   Index 47 — foeValid  (1.0 = valid, 0.0 = not available)
-     *
-     * Primary danger zone: cells [4] (centre-middle) and [7] (centre-bottom).
-     * Returns null on the first frame or before nativeInit.
-     */
-    external fun nativeGetGridResult(): FloatArray?
-
-    /** Set the clockwise rotation (0/90/180/270) for the RGBA overlay. */
-    external fun nativeSetRenderRotation(degrees: Int)
-
-    /** Release all native resources.  Call from Activity.onDestroy(). */
+    /** Release all native resources. Call from the GL thread. */
     external fun nativeDestroy()
 }
